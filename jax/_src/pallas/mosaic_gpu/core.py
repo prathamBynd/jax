@@ -94,7 +94,12 @@ class CompilerParams:
 
   Attributes:
     approx_math: If True, the compiler is allowed to use approximate
-      implementations of some math operations, e.g. ``exp``. Defaults to False.
+      implementations of some math operations, e.g. ``exp`` and multiplying by
+      the precomputed reciprocal for FP32 division by a finite normal constant
+      ``c`` with ``2**-126 <= |c| <= 2**126`` (``arith.divf`` with
+      ``arcp,contract``, allowing FMA fusion with adjacent
+      additions/subtractions; other FP32 divisions retain their default
+      lowering, e.g. ``div.full.f32`` for dynamic ``a / b``). Defaults to False.
     dimension_semantics: A list of dimension semantics for each grid dimension
       of the kernel. Either "parallel" for dimensions that can execute in any
       order, or "sequential" for dimensions that must be executed sequentially.

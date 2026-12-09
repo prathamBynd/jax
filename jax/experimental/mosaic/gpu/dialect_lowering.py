@@ -1179,6 +1179,16 @@ def _mgpu_async_load_op_lowering_rule(
 
   # TODO(dasenov): Add support for the remaining op properties.
   oob_mode = lc.OOBFillMode(ir.IntegerAttr(load_op.oob_fill_mode).value)
+  # TODO(jianmingt): Remove `getattr` once minimum jaxlib version is >= 0.12.2.
+  l2_cache_hint_attr = getattr(load_op, "l2_cache_hint", None)
+  l2_cache_hint = (
+      cast(
+          lc.L2CacheHint,
+          str(mgpu.L2CacheHint(ir.IntegerAttr(l2_cache_hint_attr).value)),  # pyrefly: ignore[missing-attribute]
+      )
+      if l2_cache_hint_attr is not None
+      else None
+  )
   ctx.launch_context.async_copy(
       src_ref=load_op.source,
       dst_ref=unwrapped_dst,
@@ -1196,6 +1206,7 @@ def _mgpu_async_load_op_lowering_rule(
           else lc.AsyncCopyImplementation.TMA
       ),
       gmem_peer_id=load_op.gmem_peer_id,
+      l2_cache_hint=l2_cache_hint,
       **{} if is_cp_async else predicate,  # pyrefly: ignore[bad-argument-type]
   )
   return []
@@ -1572,9 +1583,23 @@ def _divf_lowering_rule(
       ):
         rhs = _fragmented_array_from_ir(op.rhs, layout)
         return [fragmented_array_to_ir(1 / rhs, op.result.type)]
-  return _binary_op_lowering_rule(
-      ctx, op, is_signed=None, impl=operator.truediv
-  )
+  impl: Callable[
+      [fa.FragmentedArray, fa.FragmentedArray], fa.FragmentedArray
+  ] = operator.truediv
+  # Only forward `arcp,contract` (matching Pallas lowering); bare `arcp`
+  # blocks FMA contraction into `fma.rn.f32` / `FFMA`.
+  if (
+      isinstance(lhs_ty.element_type, ir.F32Type)
+      and op.fastmath == ir.Attribute.parse("#arith.fastmath<arcp,contract>")
+  ):
+    divf_fast = functools.partial(
+        arith.divf,
+        fastmath=arith.FastMathFlags.arcp | arith.FastMathFlags.contract,
+    )
+    impl = lambda lhs, rhs: lhs._pointwise(
+        divf_fast, rhs, distributes_over=("prod",)
+    )
+  return _binary_op_lowering_rule(ctx, op, is_signed=None, impl=impl)
 
 _lowerings[arith.DivFOp.OPERATION_NAME] = _divf_lowering_rule
 

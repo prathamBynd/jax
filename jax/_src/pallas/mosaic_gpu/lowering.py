@@ -2660,8 +2660,74 @@ def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
   )
 
 
-def _div(x, y):
-  return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
+_F32_ARCP_MIN = math.ldexp(1.0, -126)
+_F32_ARCP_MAX = math.ldexp(1.0, 126)
+# Include `contract` (matching `fragmented_array.{addf,subf,mulf}`) so LLVM
+# `InstCombine` copies it onto the folded `fmul`, enabling `fma.rn.f32` / `FFMA`
+# fusion with adjacent adds instead of emitting an unfusable `mul.rn.f32`.
+_F32_ARCP_FASTMATH = (
+    arith_dialect.FastMathFlags.arcp | arith_dialect.FastMathFlags.contract
+)
+
+
+def _is_safe_f32_arcp_divisor(val: Any) -> bool:
+  """Returns whether `val` is a splat/scalar normal f32 constant with normal 1/val.
+
+  Restricts `arcp` to `2**-126 <= |c| <= 2**126` so both `c` and `1.0 / c` are
+  strictly normal binary32 values (avoiding subnormal divisors with normal
+  inexact reciprocals in LLVM `DAGCombiner` and keeping `arcp` off constants
+  `InstCombine` declines to fold). LLVM `InstCombine` then folds `x / c` to
+  contractible `mul.f32(x2)` / `fma.rn.f32(x2)` (< 1.5 ULP vs exact `x / c`,
+  <= 1 ULP vs `RN(x / c)` for standalone division) while preserving `NaN`,
+  `+-Inf`, `+-0.0`, and subnormal inputs.
+  """
+  if isinstance(val, mgpu.FragmentedArray):
+    if not (
+        isinstance(val.layout, mgpu.WGSplatFragLayout)
+        and isinstance(val.mlir_dtype, ir.F32Type)
+    ):
+      return False
+    val = val.registers.item()
+  while isinstance(val, ir.OpResult) and isinstance(
+      val.owner.opview,
+      (vector_dialect.BroadcastOp, mgpu.dialect.BroadcastInDimOp),
+  ):
+    op = val.owner.opview
+    val = (
+        op.source if isinstance(op, vector_dialect.BroadcastOp) else op.operand
+    )
+  if not (
+      isinstance(val, ir.OpResult)
+      and isinstance(val.owner.opview, arith_dialect.ConstantOp)
+  ):
+    return False
+  attr = val.owner.opview.value
+  if isinstance(attr, ir.FloatAttr) and isinstance(attr.type, ir.F32Type):
+    c = float(attr)
+  elif (
+      isinstance(attr, ir.DenseElementsAttr)
+      and attr.is_splat
+      and isinstance(ir.ShapedType(attr.type).element_type, ir.F32Type)
+  ):
+    c = float(ir.FloatAttr(attr.get_splat_value()))
+  else:
+    return False
+  return math.isfinite(c) and _F32_ARCP_MIN <= abs(c) <= _F32_ARCP_MAX
+
+
+def _div_lowering_rule(ctx: LoweringRuleContext, x, y):
+  def impl(lhs, rhs):
+    if not isinstance(lhs.mlir_dtype, ir.FloatType):
+      return lhs.trunc_div(rhs)
+    if ctx.module_ctx.approx_math and _is_safe_f32_arcp_divisor(rhs):
+      return lhs._pointwise(
+          partial(arith_dialect.divf, fastmath=_F32_ARCP_FASTMATH),
+          rhs,
+          distributes_over=("prod",),
+      )
+    return lhs / rhs
+
+  return _binary_op_lowering_rule(ctx, x, y, impl=impl)
 
 
 for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
@@ -2669,7 +2735,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
     lax.mul_p: _mul_lowering_rule,
-    lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
+    lax.div_p: _div_lowering_rule,
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
     lax.or_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x | y),
@@ -2763,15 +2829,28 @@ def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
   )
 
 
+def _div_lowering_rule_wg(ctx: LoweringRuleContext, x, y):
+  def f_impl(lhs, rhs):
+    fastmath = (
+        _F32_ARCP_FASTMATH
+        if ctx.module_ctx.approx_math and _is_safe_f32_arcp_divisor(rhs)
+        else None
+    )
+    return arith_dialect.divf(lhs, rhs, fastmath=fastmath)
+
+  return _binary_op_lowering_rule_wg(
+      ctx,
+      x,
+      y,
+      si_impl=arith_dialect.divsi,
+      ui_impl=arith_dialect.divui,
+      f_impl=f_impl,
+  )
+
+
 for op, si_impl, ui_impl, f_impl in [
     (lax.add_p, arith_dialect.addi, arith_dialect.addi, arith_dialect.addf),
     (lax.sub_p, arith_dialect.subi, arith_dialect.subi, arith_dialect.subf),
-    (
-        lax.div_p,
-        arith_dialect.divsi,
-        arith_dialect.divui,
-        arith_dialect.divf,
-    ),
     (lax.rem_p, arith_dialect.remsi, arith_dialect.remui, arith_dialect.remf),
     (
         lax.max_p,
@@ -2800,6 +2879,8 @@ for op, si_impl, ui_impl, f_impl in [
 
 mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
 mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.div_p] = _div_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.div_p] = _div_lowering_rule_wg
 
 
 def _binary_boolean_op_lowering_rule_wg(

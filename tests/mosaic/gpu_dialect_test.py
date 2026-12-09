@@ -15,6 +15,7 @@
 """(Deviceless) tests for the Mosaic GPU MLIR dialect."""
 
 import contextlib
+import io
 import os
 import re
 import tempfile
@@ -134,7 +135,7 @@ class MosaicGpuTest(parameterized.TestCase):
     return result
 
   @contextlib.contextmanager
-  def kernel(self):
+  def kernel(self, cluster_size=(1, 1, 1)):
     with ir.InsertionPoint(self.module.body):
       func_op = func.FuncOp("main", ir.FunctionType.get([], []))
       entry_block = func_op.add_entry_block()
@@ -150,7 +151,7 @@ class MosaicGpuTest(parameterized.TestCase):
         launch_ctx = launch_context.LaunchContext(
             self.module,
             launch_context.Scratch(launch_op),
-            cluster_size=(1, 1, 1),
+            cluster_size=cluster_size,
             buffers=dummy_buffers,
         )
         func.ReturnOp([])
@@ -522,6 +523,143 @@ class DialectTest(MosaicGpuTest):
     with self.assertRaisesRegex(
         ir.MLIRError,
         "Only one index may be a vector.*dimensions 0 and 1.",
+    ):
+      self.module.operation.verify()
+
+  @parameterized.parameters(
+      ("EvictNormal", "evict_normal"),
+      ("EvictFirst", "evict_first"),
+      ("EvictLast", "evict_last"),
+  )
+  def test_async_load_op_l2_cache_hint_valid_and_roundtrip(
+      self, hint_name, hint_str
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    hint_enum = getattr(mgpu.dialect.L2CacheHint, hint_name)
+    self.assertEqual(str(hint_enum), hint_str)
+    with ir.InsertionPoint(self.module.body):
+      i32 = ir.IntegerType.get_signless(32)
+      source, destination, barrier, *indices = undefs(
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+          i32,
+          i32,
+      )
+      load_op = mgpu.dialect.AsyncLoadOp(
+          source,
+          destination,
+          indices,
+          slice_lengths=[4, 8],
+          barrier=barrier,
+          collective=ir.ArrayAttr.get([]),
+          l2_cache_hint=hint_enum,
+      )
+
+    self.assertTrue(self.module.operation.verify())
+    self.assertEqual(ir.IntegerAttr(load_op.l2_cache_hint).value, int(hint_enum))
+
+    # Textual MLIR round-trip preserves the l2_cache_hint property.
+    parsed_text = ir.Module.parse(str(self.module))
+    self.assertTrue(parsed_text.operation.verify())
+    text_loads = [
+        op
+        for op in parsed_text.body.operations
+        if isinstance(op, mgpu.dialect.AsyncLoadOp)
+    ]
+    self.assertLen(text_loads, 1)
+    self.assertEqual(
+        ir.IntegerAttr(text_loads[0].l2_cache_hint).value, int(hint_enum)
+    )
+
+    # Bytecode MLIR round-trip preserves the l2_cache_hint property.
+    buf = io.BytesIO()
+    self.module.operation.write_bytecode(buf)
+    parsed_bytecode = ir.Module.parse(buf.getvalue())
+    self.assertTrue(parsed_bytecode.operation.verify())
+    bytecode_loads = [
+        op
+        for op in parsed_bytecode.body.operations
+        if isinstance(op, mgpu.dialect.AsyncLoadOp)
+    ]
+    self.assertLen(bytecode_loads, 1)
+    self.assertEqual(
+        ir.IntegerAttr(bytecode_loads[0].l2_cache_hint).value, int(hint_enum)
+    )
+
+  def test_async_load_op_invalid_l2_cache_hint_value_fails(self):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      i32 = ir.IntegerType.get_signless(32)
+      source, destination, barrier, *indices = undefs(
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+          i32,
+          i32,
+      )
+      mgpu.dialect.async_load(
+          source,
+          destination,
+          indices,
+          slice_lengths=[4, 8],
+          barrier=barrier,
+          collective=ir.ArrayAttr.get([]),
+          l2_cache_hint=mgpu.dialect.L2CacheHint.EvictFirst,
+      )
+
+    valid_mlir = str(self.module)
+    self.assertIn("l2_cache_hint = 1 : i32", valid_mlir)
+    invalid_int_mlir = valid_mlir.replace(
+        "l2_cache_hint = 1 : i32", "l2_cache_hint = 99 : i32"
+    )
+    with self.assertRaisesRegex(
+        ir.MLIRError,
+        "Invalid attribute `l2_cache_hint` in property conversion",
+    ):
+      ir.Module.parse(invalid_int_mlir)
+
+    invalid_type_mlir = valid_mlir.replace(
+        "l2_cache_hint = 1 : i32", 'l2_cache_hint = "evict_first"'
+    )
+    with self.assertRaisesRegex(
+        ir.MLIRError,
+        "Invalid attribute `l2_cache_hint` in property conversion",
+    ):
+      ir.Module.parse(invalid_type_mlir)
+
+  def test_async_load_op_l2_cache_hint_requires_barrier(self):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      i32 = ir.IntegerType.get_signless(32)
+      source, destination, *indices = undefs(
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          i32,
+          i32,
+      )
+      mgpu.dialect.async_load(
+          source,
+          destination,
+          indices,
+          slice_lengths=[4, 8],
+          barrier=None,
+          collective=ir.ArrayAttr.get([]),
+          oob_fill_mode=ir.IntegerAttr.get(
+              i32, mgpu.dialect.OOBFillMode.kPromiseInBounds
+          ),
+          l2_cache_hint=mgpu.dialect.L2CacheHint.EvictFirst,
+      )
+
+    with self.assertRaisesRegex(
+        ir.MLIRError,
+        "`l2_cache_hint` requires a `barrier`",
     ):
       self.module.operation.verify()
 
@@ -2978,6 +3116,55 @@ class DialectLoweringTest(MosaicGpuTest):
     self.assertLen(conversion_ops, 1)
     self.assertEqual(conversion_ops[0].result.type, scalar_out_ty)
 
+  @parameterized.product(
+      fastmath=(
+          None,
+          arith.FastMathFlags.arcp,
+          arith.FastMathFlags.arcp | arith.FastMathFlags.contract,
+          arith.FastMathFlags.afn,
+      ),
+      get_elt_ty=(
+          ir.F32Type.get,
+          ir.BF16Type.get,
+          ir.F16Type.get,
+          ir.F64Type.get,
+      ),
+  )
+  def test_lowering_divf_arcp(self, fastmath, get_elt_ty):
+    shape = (4, 32)
+    with self.kernel() as launch_ctx:
+      elt_ty = get_elt_ty()
+      vec_ty = ir.VectorType.get(shape, elt_ty)
+      ref_ty = ir.MemRefType.get(shape, elt_ty)
+      ptr = llvm.mlir_undef(llvm.PointerType.get())
+      ref = mgpu_utils.ptr_as_memref(ptr, ref_ty)
+      lhs = mgpu.dialect.vector_load(ref)
+      rhs = arith.ConstantOp(
+          vec_ty,
+          ir.DenseElementsAttr.get_splat(vec_ty, ir.FloatAttr.get(elt_ty, 448.0)),
+      )
+      div_op = arith.DivFOp(lhs, rhs, fastmath=fastmath)
+      mgpu.dialect.vector_store(div_op, ref)
+
+    mgpu.infer_layout(self.module)
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    divf_ops = self.find_ops(arith.DivFOp)
+    self.assertNotEmpty(divf_ops)
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    self.assertFalse(
+        any("rcp." in s or "div." in s for s in asm_strings), asm_strings
+    )
+    expected_str = "#arith.fastmath<none>"
+    if get_elt_ty is ir.F32Type.get and fastmath == (
+        arith.FastMathFlags.arcp | arith.FastMathFlags.contract
+    ):
+      expected_str = "#arith.fastmath<arcp,contract>"
+    expected_flag = ir.Attribute.parse(expected_str)
+    for op in divf_ops:
+      self.assertEqual(op.fastmath, expected_flag)
+
   @parameterized.parameters(
       (True, False, False),
       (False, True, False),
@@ -3597,6 +3784,405 @@ class DialectLoweringTest(MosaicGpuTest):
           k_encoding = (idesc >> 29) & 1
         instr_ks.append({0: 32, 1: 64}[k_encoding])
     self.assertEqual(instr_ks, [64] * (k // 64))
+
+  @parameterized.parameters(
+      ("EvictNormal", "evict_normal"),
+      ("EvictFirst", "evict_first"),
+      ("EvictLast", "evict_last"),
+  )
+  def test_async_load_op_l2_cache_hint_lowering_contiguous(
+      self, hint_name, hint_str
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    hint_enum = getattr(mgpu.dialect.L2CacheHint, hint_name)
+    i32 = ir.IntegerType.get_signless(32)
+    shape = (64,)
+    with self.kernel() as launch_ctx:
+      source = undefs(ir.MemRefType.get(shape, ir.F32Type.get()))
+      source.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      smem_ty = ir.MemRefType.get(
+          shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+      )
+      destination = mgpu.dialect.slice_smem(smem_ty, 0)
+      empty_transforms = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+      destination.owner.attributes["out_transforms"] = empty_transforms
+      barrier = undefs(
+          ir.MemRefType.get(
+              [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+          )
+      )
+      zero = arith.constant(i32, 0)
+      load_op = mgpu.dialect.AsyncLoadOp(
+          source,
+          destination,
+          [zero],
+          slice_lengths=list(shape),
+          barrier=barrier,
+          collective=ir.ArrayAttr.get([]),
+          oob_fill_mode=ir.IntegerAttr.get(
+              i32, mgpu.dialect.OOBFillMode.kPromiseInBounds
+          ),
+          l2_cache_hint=hint_enum,
+      )
+      load_op.attributes["in_transforms"] = empty_transforms
+
+    self.assertTrue(self.module.operation.verify())
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    if hint_str == "evict_normal":
+      self.assertFalse(any("createpolicy" in s for s in asm_strings), asm_strings)
+      self.assertFalse(any("L2::cache_hint" in s for s in asm_strings), asm_strings)
+      self.assertTrue(
+          any(
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [$0]"
+              in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+    else:
+      self.assertTrue(
+          any(
+              f"createpolicy.fractional.L2::{hint_str}.b64 $0;" in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+      self.assertTrue(
+          any(
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+              ".L2::cache_hint"
+              in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+
+  @parameterized.parameters(
+      ("EvictNormal", "evict_normal"),
+      ("EvictFirst", "evict_first"),
+      ("EvictLast", "evict_last"),
+  )
+  def test_async_load_op_l2_cache_hint_lowering_tiled(
+      self, hint_name, hint_str
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    hint_enum = getattr(mgpu.dialect.L2CacheHint, hint_name)
+    i32 = ir.IntegerType.get_signless(32)
+    shape = (64, 64)
+    with self.kernel() as launch_ctx:
+      source = undefs(ir.MemRefType.get(shape, ir.F32Type.get()))
+      source.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      smem_ty = ir.MemRefType.get(
+          shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+      )
+      destination = mgpu.dialect.slice_smem(smem_ty, 0)
+      empty_transforms = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+      destination.owner.attributes["out_transforms"] = empty_transforms
+      barrier = undefs(
+          ir.MemRefType.get(
+              [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+          )
+      )
+      zero = arith.constant(i32, 0)
+      load_op = mgpu.dialect.AsyncLoadOp(
+          source,
+          destination,
+          [zero, zero],
+          slice_lengths=list(shape),
+          barrier=barrier,
+          collective=ir.ArrayAttr.get([]),
+          oob_fill_mode=ir.IntegerAttr.get(
+              i32, mgpu.dialect.OOBFillMode.kZeros
+          ),
+          l2_cache_hint=hint_enum,
+      )
+      load_op.attributes["in_transforms"] = empty_transforms
+
+    self.assertTrue(self.module.operation.verify())
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    if hint_str == "evict_normal":
+      self.assertFalse(any("createpolicy" in s for s in asm_strings), asm_strings)
+      self.assertFalse(any("L2::cache_hint" in s for s in asm_strings), asm_strings)
+      self.assertTrue(
+          any(
+              "cp.async.bulk.tensor.2d.shared::cta.global"
+              ".mbarrier::complete_tx::bytes [$0]"
+              in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+    else:
+      self.assertTrue(
+          any(
+              f"createpolicy.fractional.L2::{hint_str}.b64 $0;" in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+      self.assertTrue(
+          any(
+              "cp.async.bulk.tensor.2d.shared::cta.global"
+              ".mbarrier::complete_tx::bytes.L2::cache_hint"
+              in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+
+  def test_async_load_op_l2_cache_hint_lowering_multicast(self):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    i32 = ir.IntegerType.get_signless(32)
+    shape = (64, 64)
+    with self.kernel(cluster_size=(2, 1, 1)) as launch_ctx:
+      source = undefs(ir.MemRefType.get(shape, ir.F32Type.get()))
+      source.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      smem_ty = ir.MemRefType.get(
+          shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+      )
+      destination = mgpu.dialect.slice_smem(smem_ty, 0)
+      empty_transforms = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+      destination.owner.attributes["out_transforms"] = empty_transforms
+      barrier = undefs(
+          ir.MemRefType.get(
+              [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+          )
+      )
+      zero = arith.constant(i32, 0)
+      load_op = mgpu.dialect.AsyncLoadOp(
+          source,
+          destination,
+          [zero, zero],
+          slice_lengths=list(shape),
+          barrier=barrier,
+          collective=ir.ArrayAttr.get(
+              [ir.IntegerAttr.get(i32, int(gpu.Dimension.x))]
+          ),
+          oob_fill_mode=ir.IntegerAttr.get(
+              i32, mgpu.dialect.OOBFillMode.kZeros
+          ),
+          l2_cache_hint=mgpu.dialect.L2CacheHint.EvictLast,
+      )
+      load_op.attributes["in_transforms"] = empty_transforms
+
+    self.assertTrue(self.module.operation.verify())
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    self.assertTrue(
+        any(
+            "createpolicy.fractional.L2::evict_last.b64 $0;" in s
+            for s in asm_strings
+        ),
+        asm_strings,
+    )
+    self.assertTrue(
+        any(
+            "cp.async.bulk.tensor.2d.shared::cluster.global"
+            ".mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint"
+            in s
+            for s in asm_strings
+        ),
+        asm_strings,
+    )
+
+  @parameterized.parameters(
+      (
+          "partitioned",
+          (2, 1, 1),
+          "EvictFirst",
+          "evict_first",
+          "cp.async.bulk.tensor.2d.shared::cta.global.tile"
+          ".mbarrier::complete_tx::bytes.cta_group::2.L2::cache_hint",
+      ),
+      (
+          "replicated",
+          (2, 1, 1),
+          "EvictLast",
+          "evict_last",
+          "cp.async.bulk.tensor.2d.shared::cluster.global.tile"
+          ".mbarrier::complete_tx::bytes.cta_group::2.multicast::cluster"
+          ".L2::cache_hint",
+      ),
+      (
+          "replicated",
+          (2, 2, 1),
+          "EvictNormal",
+          "evict_normal",
+          "cp.async.bulk.tensor.2d.shared::cluster.global.tile"
+          ".mbarrier::complete_tx::bytes.cta_group::2.multicast::cluster\n",
+      ),
+  )
+  def test_async_load_op_l2_cache_hint_lowering_leader_tracked(
+      self, mode, cluster_size, hint_name, hint_str, expected_ptx
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "L2CacheHint"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    hint_enum = getattr(mgpu.dialect.L2CacheHint, hint_name)
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    gmem_shape = (64, 64)
+    if mode == "partitioned":
+      smem_shape = (32, 64)
+      leader_tracked = mgpu.dialect.CopyPartitionedAttr.get(0)
+    else:
+      smem_shape = (64, 64)
+      leader_tracked = mgpu.dialect.CopyReplicatedAttr.get()
+    with self.kernel(cluster_size=cluster_size) as launch_ctx:
+      source = undefs(ir.MemRefType.get(gmem_shape, ir.F32Type.get()))
+      source.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      smem_ty = ir.MemRefType.get(
+          smem_shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+      )
+      destination = mgpu.dialect.slice_smem(smem_ty, 0)
+      empty_transforms = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+      destination.owner.attributes["out_transforms"] = empty_transforms
+      barrier = undefs(
+          ir.MemRefType.get(
+              [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+          )
+      )
+      zero = arith.constant(i32, 0)
+      load_op = mgpu.dialect.AsyncLoadOp(
+          source,
+          destination,
+          [zero, zero],
+          slice_lengths=list(gmem_shape),
+          barrier=barrier,
+          collective=ir.ArrayAttr.get(
+              [ir.IntegerAttr.get(i32, int(gpu.Dimension.x))]
+          ),
+          leader_tracked=leader_tracked,
+          oob_fill_mode=ir.IntegerAttr.get(
+              i32, mgpu.dialect.OOBFillMode.kZeros
+          ),
+          l2_cache_hint=hint_enum,
+      )
+      load_op.attributes["in_transforms"] = empty_transforms
+
+    self.assertTrue(self.module.operation.verify())
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    if hint_str == "evict_normal":
+      self.assertFalse(any("createpolicy" in s for s in asm_strings), asm_strings)
+      self.assertFalse(any("L2::cache_hint" in s for s in asm_strings), asm_strings)
+    else:
+      self.assertTrue(
+          any(
+              f"createpolicy.fractional.L2::{hint_str}.b64 $0;" in s
+              for s in asm_strings
+          ),
+          asm_strings,
+      )
+    self.assertTrue(
+        any(expected_ptx in s for s in asm_strings),
+        asm_strings,
+    )
+    if cluster_size == (2, 2, 1):
+      self.assertTrue(
+          any("%cluster_ctarank" in s for s in asm_strings),
+          asm_strings,
+      )
+
+  def test_async_copy_l2_cache_hint_validation_guards(self):
+    i32 = ir.IntegerType.get_signless(32)
+    shape = (64, 64)
+    gmem_ty = ir.MemRefType.get(shape, ir.F32Type.get())
+    smem_ty = ir.MemRefType.get(
+        shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+    )
+    barrier_ty = ir.MemRefType.get(
+        [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+    )
+
+    with self.kernel() as launch_ctx:
+      gmem_ref, smem_ref, barrier_memref = undefs(gmem_ty, smem_ty, barrier_ty)
+      gmem_ref.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      barrier = mgpu_utils.DialectBarrierRef.from_barrier_memref(
+          barrier_memref
+      ).barrier_ref
+
+      with self.assertRaisesRegex(ValueError, "Unsupported L2 cache hint"):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            barrier=barrier,
+            l2_cache_hint="invalid_hint",  # type: ignore[arg-type]
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "only supported for GMEM -> SMEM copies"
+      ):
+        launch_ctx.async_copy(
+            src_ref=smem_ref,
+            dst_ref=gmem_ref,
+            l2_cache_hint="evict_first",
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "only supported for GMEM -> SMEM copies"
+      ):
+        launch_ctx.async_copy(
+            src_ref=smem_ref,
+            dst_ref=gmem_ref,
+            l2_cache_hint="evict_normal",
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "CP_ASYNC implementation does not support l2_cache_hint"
+      ):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            implementation=launch_context.AsyncCopyImplementation.CP_ASYNC,
+            oob_mode=launch_context.OOBFillMode.PROMISE_IN_BOUNDS,
+            l2_cache_hint="evict_first",
+        )
+
+      gather_idxs = mgpu.FragmentedArray.splat(
+          arith.constant(i32, 0),
+          (64,),
+          layout=mgpu.TMA_INDICES_LAYOUT,
+          is_signed=False,
+      )
+      with self.assertRaisesRegex(
+          NotImplementedError, "Gather/scatter TMA does not support l2_cache_hint"
+      ):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            gmem_slice=(gather_idxs, slice(None)),
+            barrier=barrier,
+            l2_cache_hint="evict_first",
+        )
 
 
 if hp is not None:

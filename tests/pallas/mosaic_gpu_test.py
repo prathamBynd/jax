@@ -456,6 +456,298 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     rtol = 1e-2 if approx_math else 2e-3
     np.testing.assert_allclose(y, lax.tanh(x), atol=atol, rtol=rtol)
 
+  @parameterized.product(
+      divisor=(448.0, -3.0, math.sqrt(128.0)),
+      approx_math=(False, True),
+      scalar=(False, True),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_div_constant_approx_math(self, divisor, approx_math, scalar):
+    shape = () if scalar else (256,)
+    c_f32 = float(np.float32(divisor))
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=approx_math),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...] / c_f32
+
+    if scalar:
+      x = jnp.array(3.7, dtype=jnp.float32)
+    else:
+      x = jnp.concatenate([
+          jnp.array(
+              [0.0, -0.0, 2.0**-127, -2.0**-127, jnp.inf, -jnp.inf, jnp.nan],
+              dtype=jnp.float32,
+          ),
+          jnp.linspace(-20.0, 20.0, 249, dtype=jnp.float32),
+      ])
+
+    with tempfile.TemporaryDirectory() as dump_dir:
+      with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+        y = jax.block_until_ready(kernel(x))
+      [ptx_file] = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+      with open(os.path.join(dump_dir, ptx_file)) as f:
+        ptx = f.read()
+
+    inline_asm_blocks = re.findall(
+        r"// begin inline asm.*?// end inline asm", ptx, flags=re.DOTALL
+    )
+    self.assertFalse(
+        any("rcp." in blk or "div." in blk for blk in inline_asm_blocks),
+        inline_asm_blocks,
+    )
+    self.assertNotIn("div.approx", ptx)
+    self.assertNotIn("rcp.approx.ftz", ptx)
+    if approx_math:
+      self.assertNotIn("div.", ptx)
+      self.assertNotIn("rcp.", ptx)
+      self.assertRegex(ptx, r"\bmul\.f32(x2)?\b")
+      expected = np.asarray(x, dtype=np.float32) * (
+          np.float32(1.0) / np.float32(c_f32)
+      )
+      np.testing.assert_array_equal(y, expected)
+      if not scalar:
+        self.assertTrue(np.isnan(y[6]))
+        np.testing.assert_array_equal(
+            np.signbit(y[:2]), np.signbit(np.asarray(x[:2]) / np.float32(c_f32))
+        )
+    else:
+      self.assertIn("div.full.f32", ptx)
+      np.testing.assert_allclose(y, x / np.float32(c_f32), rtol=1e-6)
+
+  @parameterized.parameters(448.0, 128.0, -3.0)
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_div_constant_approx_math_fma_fusion(self, divisor):
+    c_f32 = float(np.float32(divisor))
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, acc_ref, o_ref):
+      o_ref[...] = acc_ref[...] + x_ref[...] / c_f32
+
+    x = jnp.linspace(-10.0, 10.0, 256, dtype=jnp.float32)
+    acc = jnp.linspace(1.0, 5.0, 256, dtype=jnp.float32)
+    with tempfile.TemporaryDirectory() as dump_dir:
+      with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+        y = jax.block_until_ready(kernel(x, acc))
+      [ptx_file] = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+      with open(os.path.join(dump_dir, ptx_file)) as f:
+        ptx = f.read()
+
+    self.assertNotIn("div.", ptx)
+    self.assertNotIn("rcp.", ptx)
+    self.assertRegex(ptx, r"\bfma\.rn\.f32(x2)?\b")
+    np.testing.assert_allclose(y, acc + x / np.float32(c_f32), rtol=1e-6)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_div_constant_approx_math_boundary_divisors(self):
+    def dump_div_const_ptx(divisor):
+      c_f32 = float(np.float32(divisor))
+
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+          compiler_params=plgpu.CompilerParams(approx_math=True),
+      )
+      def kernel(x_ref, o_ref):
+        o_ref[...] = x_ref[...] / c_f32
+
+      x = jnp.linspace(0.5, 20.0, 256, dtype=jnp.float32)
+      with tempfile.TemporaryDirectory() as dump_dir:
+        with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+          y = jax.block_until_ready(kernel(x))
+        [ptx_file] = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+        with open(os.path.join(dump_dir, ptx_file)) as f:
+          return y, f.read(), x
+
+    # Boundary constants inside [2^-126, 2^126] fold to mul.rn.f32(x2).
+    max_safe_non_pow2 = float(
+        np.nextafter(np.float32(math.ldexp(1.0, 126)), np.float32(0.0))
+    )
+    for c_val in (math.ldexp(1.0, 126), math.ldexp(1.0, -126), max_safe_non_pow2):
+      y, ptx, x = dump_div_const_ptx(c_val)
+      self.assertNotIn("div.", ptx)
+      self.assertRegex(ptx, r"\bmul\.f32(x2)?\b")
+      np.testing.assert_allclose(y, x / np.float32(c_val), rtol=1e-6)
+
+    # Constants outside [2^-126, 2^126] must NOT get arcp (1/c is subnormal/overflow).
+    for c_val in (1.5 * math.ldexp(1.0, 126), 3.0 * math.ldexp(1.0, -129)):
+      y, ptx, x = dump_div_const_ptx(c_val)
+      self.assertIn("div.full.f32", ptx)
+      self.assertNotIn("div.approx", ptx)
+      np.testing.assert_allclose(y, x / np.float32(c_val), rtol=1e-6)
+
+    # Zero, Inf, and NaN constants never alter lowered IR (no arcp attached).
+    for c_val in (0.0, -0.0, math.inf, math.nan):
+      def make_special_kernel(approx_math, _c=c_val):
+        @self.kernel(
+            out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+            compiler_params=plgpu.CompilerParams(approx_math=approx_math),
+        )
+        def special_kernel(x_ref, o_ref):
+          o_ref[...] = x_ref[...] / jnp.float32(_c)
+
+        return special_kernel
+
+      x = jnp.linspace(1.0, 2.0, 256, dtype=jnp.float32)
+      self.assertEqual(
+          jax.jit(make_special_kernel(True)).lower(x).as_text(),
+          jax.jit(make_special_kernel(False)).lower(x).as_text(),
+      )
+      with np.errstate(all="ignore"):
+        expected = np.asarray(x, dtype=np.float32) / np.float32(c_val)
+      np.testing.assert_array_equal(make_special_kernel(True)(x), expected)
+
+    # Dynamic divisor retains full-range div.full.f32 (no arcp / div.approx).
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def dyn_kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = x_ref[...] / y_ref[...]
+
+    flt_max = float(np.finfo(np.float32).max)
+    dx = jnp.pad(
+        jnp.array([flt_max, -flt_max, 2.0**-127, 1.0], dtype=jnp.float32),
+        (0, 252),
+        constant_values=4.0,
+    )
+    dy = jnp.pad(
+        jnp.array([flt_max, flt_max, 2.0**-127, 2.0**-127], dtype=jnp.float32),
+        (0, 252),
+        constant_values=3.0,
+    )
+    with tempfile.TemporaryDirectory() as dump_dir:
+      with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+        dyn_res = jax.block_until_ready(dyn_kernel(dx, dy))
+      [ptx_file] = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+      with open(os.path.join(dump_dir, ptx_file)) as f:
+        dyn_ptx = f.read()
+    self.assertIn("div.full.f32", dyn_ptx)
+    self.assertNotIn("div.approx", dyn_ptx)
+    np.testing.assert_allclose(dyn_res, dx / dy, rtol=1e-6)
+
+  @parameterized.product(
+      op_name=("one_div", "jnp_reciprocal", "pow2_div"),
+      approx_math=(False, True),
+      scalar=(False, True),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_div_head_reciprocal_and_pow2_ptx(self, op_name, approx_math, scalar):
+    ops = {
+        "one_div": lambda x: 1.0 / x,
+        "jnp_reciprocal": jnp.reciprocal,
+        "pow2_div": lambda x: (x / 1.0) / 128.0,
+    }
+    op = ops[op_name]
+    shape = () if scalar else (256,)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=approx_math),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = op(x_ref[...])
+
+    if scalar:
+      x = jnp.array(3.7, dtype=jnp.float32)
+    else:
+      x = jnp.concatenate([
+          jnp.array(
+              [2.0**-127, 2.0**127, -2.0**-127, -2.0**127], dtype=jnp.float32
+          ),
+          jnp.linspace(-20.0, -0.5, 126, dtype=jnp.float32),
+          jnp.linspace(0.5, 20.0, 126, dtype=jnp.float32),
+      ])
+
+    with tempfile.TemporaryDirectory() as dump_dir:
+      with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+        y = jax.block_until_ready(kernel(x))
+      [ptx_file] = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+      with open(os.path.join(dump_dir, ptx_file)) as f:
+        ptx = f.read()
+
+    # LLVM natively handles 1.0 / x -> rcp.approx.f32 and x / 2^k -> mul.rn.f32
+    # without inline asm under -nvptx-prec-divf32=1, even when approx_math=False.
+    inline_asm_blocks = re.findall(
+        r"// begin inline asm.*?// end inline asm", ptx, flags=re.DOTALL
+    )
+    self.assertFalse(
+        any("rcp." in blk or "div." in blk for blk in inline_asm_blocks),
+        inline_asm_blocks,
+    )
+    self.assertNotIn("rcp.approx.ftz", ptx)
+    self.assertNotIn("div.approx", ptx)
+    if op_name == "pow2_div":
+      self.assertNotIn("div.", ptx)
+      self.assertNotIn("rcp.", ptx)
+      np.testing.assert_array_equal(y, x / jnp.float32(128.0))
+    else:
+      self.assertIn("rcp.approx.f32", ptx)
+      self.assertNotIn("div.full.f32", ptx)
+      np.testing.assert_allclose(y, op(x), rtol=1e-6)
+      if not scalar:
+        np.testing.assert_array_equal(y[:4], op(x)[:4])
+
+  def test_div_approx_math_warp_map(self):
+    @self.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+        ),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, y_ref, o_const, o_pow2, o_rcp, o_div):
+      @plgpu.warp_map
+      def _(warp_id):
+        vx = x_ref[warp_id]
+        vy = y_ref[warp_id]
+        o_const[warp_id] = vx / 448.0
+        o_pow2[warp_id] = vx / 128.0
+        o_rcp[warp_id] = 1.0 / vx
+        o_div[warp_id] = vx / vy
+
+    x = jnp.array([2.0, -4.0, 2.0**-127, 7.5], dtype=jnp.float32)
+    y = jnp.array([3.0, 5.0, 2.0**-127, -2.5], dtype=jnp.float32)
+    o_const, o_pow2, o_rcp, o_div = kernel(x, y)
+    np.testing.assert_array_equal(
+        o_const, np.asarray(x) * (np.float32(1.0) / np.float32(448.0))
+    )
+    np.testing.assert_array_equal(o_pow2, x / jnp.float32(128.0))
+    np.testing.assert_allclose(o_rcp, 1.0 / x, rtol=1e-6)
+    np.testing.assert_allclose(o_div, x / y, rtol=1e-6)
+
+  @parameterized.parameters(
+      jnp.float16, jnp.bfloat16, jnp.float64, jnp.int32, jnp.uint32
+  )
+  def test_div_approx_math_non_f32(self, dtype):
+    if dtype == jnp.float64 and not config.enable_x64.value:
+      self.skipTest("float64 requires x64 to be enabled")
+
+    def make_const_div_kernel(approx_math):
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct([256], dtype),
+          compiler_params=plgpu.CompilerParams(approx_math=approx_math),
+      )
+      def kernel(x_ref, o_ref):
+        o_ref[...] = lax.div(x_ref[...], jnp.asarray(3, dtype=dtype))
+
+      return kernel
+
+    x = (jnp.arange(256) + 1).astype(dtype)
+    self.assertEqual(
+        jax.jit(make_const_div_kernel(True)).lower(x).as_text(),
+        jax.jit(make_const_div_kernel(False)).lower(x).as_text(),
+    )
+    np.testing.assert_array_equal(
+        make_const_div_kernel(True)(x), lax.div(x, jnp.asarray(3, dtype=dtype))
+    )
+
   @parameterized.parameters(jnp.float32, jnp.int32, jnp.uint32)
   def test_sign(self, dtype):
     @functools.partial(
@@ -1311,6 +1603,204 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       if oob_mode == plgpu.OOBFillMode.PROMISE_IN_BOUNDS:
         self.assertNotIn("min.u", ptx)
+
+  @parameterized.product(
+      l2_cache_hint=list(mgpu.VALID_L2_CACHE_HINTS),
+      oob_mode=[
+          plgpu.OOBFillMode.ZEROS,
+          plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+      ],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_l2_cache_hint(self, l2_cache_hint, oob_mode):
+    self.assertIs(plgpu.L2CacheHint, mgpu.L2CacheHint)
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          oob_mode=oob_mode,
+          l2_cache_hint=l2_cache_hint,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      scratch_ref[...] = scratch_ref[...] + 1
+      plgpu.commit_smem()
+      plgpu.copy_smem_to_gmem(scratch_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      x = jax.random.normal(jax.random.key(0), shape, dtype=dtype)
+      np.testing.assert_allclose(kernel(x), x + 1.0)
+
+    ptx = output()
+    base_ptx = (
+        "cp.async.bulk.tensor.2d.shared::cta.global"
+        ".mbarrier::complete_tx::bytes"
+        if oob_mode == plgpu.OOBFillMode.ZEROS
+        else "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+    )
+    if l2_cache_hint == "evict_normal":
+      self.assertNotIn("createpolicy", ptx)
+      self.assertNotIn("L2::cache_hint", ptx)
+      self.assertIn(base_ptx, ptx)
+    else:
+      self.assertIn(f"createpolicy.fractional.L2::{l2_cache_hint}.b64", ptx)
+      self.assertIn(f"{base_ptx}.L2::cache_hint", ptx)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_l2_cache_hint_multicast(self):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, *shape), dtype),
+        cluster=(2,),
+        cluster_names=("x",),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      cluster_idx = lax.axis_index("x")
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          collective_axes="x",
+          l2_cache_hint="evict_last",
+      )
+      plgpu.barrier_wait(barrier_ref)
+      o_ref[cluster_idx] = scratch_ref[...]
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      x = jax.random.normal(jax.random.key(0), shape, dtype=dtype)
+      out = kernel(x)
+      np.testing.assert_array_equal(out[0], x)
+      np.testing.assert_array_equal(out[1], x)
+
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+    self.assertIn(".multicast::cluster.L2::cache_hint", ptx)
+
+  def test_copy_gmem_to_smem_l2_cache_hint_errors(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def invalid_hint_kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          l2_cache_hint="bogus_hint",  # type: ignore[arg-type]
+      )
+      plgpu.barrier_wait(barrier_ref)
+      o_ref[...] = scratch_ref[...]
+
+    x = jnp.zeros(shape, dtype=dtype)
+    with self.assertRaisesRegex(ValueError, "Unsupported l2_cache_hint"):
+      jax.jit(invalid_hint_kernel).lower(x)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16),
+        scratch_types=[plgpu.SMEM((16, 16), jnp.int16), plgpu.Barrier()],
+    )
+    def im2col_kernel(o_ref, scratch_ref, barrier_ref):
+      o_im2col = plgpu.im2col_ref(o_ref, window_shape=(3, 3))
+      plgpu.copy_gmem_to_smem(
+          o_im2col.at[:16, 0, 0, :16],
+          scratch_ref,
+          barrier_ref,
+          l2_cache_hint="evict_first",
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "im2col copies do not support l2_cache_hint"
+    ):
+      jax.jit(im2col_kernel).lower()
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype)],
+    )
+    def cp_async_kernel(x_ref_gmem, o_ref, scratch_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier=None,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          l2_cache_hint="evict_first",
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = scratch_ref[...]
+
+    with mock.patch.object(
+        mgpu.utils, "get_arch", return_value=mgpu.utils.Arch(8, 0)
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "The cp.async implementation does not support l2_cache_hint",
+      ):
+        jax.jit(cp_async_kernel).lower(x)
+
+    if jtu.is_cuda_compute_capability_at_least("10.0") and (
+        not self.is_wg_semantics()
+        or hasattr(mgpu.dialect.AsyncLoadOp, "l2_cache_hint")
+    ):
+      out_shape = (64, 128)
+      gather_gmem_shape = (128, 192)
+
+      @functools.partial(
+          self.pallas_call,
+          out_shape=jax.ShapeDtypeStruct(out_shape, jnp.int32),
+          out_specs=plgpu.BlockSpec(memory_space=plgpu.SMEM),
+          in_specs=(
+              pl.BlockSpec(memory_space=plgpu.GMEM),
+              pl.BlockSpec(memory_space=plgpu.GMEM),
+          ),
+          scratch_shapes=[plgpu.Barrier()],
+      )
+      def gather_kernel(x_ref_gmem, idx_ref, o_ref, barrier_ref):
+        idxs = plgpu.load(
+            idx_ref, layout=plgpu.Layout.TMA_INDICES, optimized=False
+        )
+        plgpu.copy_gmem_to_smem(
+            x_ref_gmem.at[idxs, 64:],
+            o_ref,
+            barrier_ref,
+            l2_cache_hint="evict_first",
+        )
+        plgpu.barrier_wait(barrier_ref)
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "Gather/scatter TMA does not support l2_cache_hint"
+      ):
+        jax.jit(gather_kernel).lower(
+            jnp.zeros(gather_gmem_shape, jnp.int32),
+            jnp.arange(out_shape[0], dtype=jnp.uint32),
+        )
 
   @parameterized.parameters(
       plgpu.OOBFillMode.UNDEFINED, plgpu.OOBFillMode.PROMISE_IN_BOUNDS
@@ -5028,9 +5518,10 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     [path] = re.findall(r'.file\s+\d+\s+"(.+)"', ptx)
     self.assertEndsWith(__file__, path)
 
+  @parameterized.parameters(False, True)
   @jtu.thread_unsafe_test()
   @jtu.skip_under_pytest("Test fails under pytest in CI")
-  def test_e8m0_reciprocal_ptx(self):
+  def test_e8m0_reciprocal_ptx(self, approx_math):
     shape = (64, 128)
     transforms = self.default_transforms(swizzle=128, dtype=jnp.dtype(jnp.float8_e8m0fnu))
     @functools.partial(
@@ -5038,6 +5529,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         out_shape=jax.ShapeDtypeStruct(shape, jnp.float8_e8m0fnu),
         in_specs=[plgpu.BlockSpec(transforms=transforms)],
         out_specs=plgpu.BlockSpec(transforms=transforms),
+        compiler_params=plgpu.CompilerParams(approx_math=approx_math),
     )
     def kernel(x_ref, o_ref):
       o_ref[...] = 1 / x_ref[...]
@@ -9222,6 +9714,74 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     result = f(a)
     np.testing.assert_array_equal(result, a)
 
+  @parameterized.parameters(
+      (plgpu.CopyPartition.PARTITIONED(0), "evict_first"),
+      (plgpu.CopyPartition.REPLICATED, "evict_last"),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_leader_tracked_l2_cache_hint(
+      self, leader_tracked, l2_cache_hint
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    block_size = (64, 64)
+    is_partitioned = isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED)
+    smem_size = (block_size[0] // 2, block_size[1]) if is_partitioned else block_size
+
+    def kernel(a_gmem, out_gmem, a_smem, tma_barrier, cluster_barrier):
+      cluster_idx = lax.axis_index("x")
+      plgpu.copy_gmem_to_smem(
+          a_gmem,
+          a_smem,
+          tma_barrier,
+          collective_axes="x",
+          leader_tracked=leader_tracked,
+          l2_cache_hint=l2_cache_hint,
+      )
+      @pl.when(cluster_idx == 0)
+      def _():
+        plgpu.barrier_wait(tma_barrier)
+      plgpu.barrier_arrive(cluster_barrier)
+      plgpu.barrier_wait(cluster_barrier)
+      if is_partitioned:
+        out_slice = pl.ds(cluster_idx * smem_size[0], smem_size[0])
+        out_gmem[out_slice] = a_smem[...]
+      else:
+        out_gmem[cluster_idx] = a_smem[...]
+
+    out_shape = block_size if is_partitioned else (2, *block_size)
+    f = self.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct(out_shape, jnp.float32),
+        cluster_names=("x",),
+        cluster=(2,),
+        scratch_types=(
+            plgpu.SMEM(smem_size, jnp.float32),
+            plgpu.Barrier(num_arrivals=1),
+            plgpu.ClusterBarrier(collective_axes=("x",)),
+        ),
+    )
+    a = jax.random.uniform(jax.random.key(0), shape=block_size, dtype=jnp.float32)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      result = f(a)
+    if is_partitioned:
+      np.testing.assert_array_equal(result, a)
+    else:
+      np.testing.assert_array_equal(result[0], a)
+      np.testing.assert_array_equal(result[1], a)
+
+    ptx = output()
+    self.assertIn(f"createpolicy.fractional.L2::{l2_cache_hint}.b64", ptx)
+    if is_partitioned:
+      self.assertIn(".cta_group::2.L2::cache_hint", ptx)
+    else:
+      self.assertIn(".cta_group::2.multicast::cluster.L2::cache_hint", ptx)
+
   def test_arrive_wait_on_tc_barrier(self):
     def kernel(out_ref, barrier):
       plgpu.barrier_arrive(barrier)
@@ -10936,6 +11496,34 @@ class PrettyPrintingTest(PallasTest):
       o_smem[...] = x_smem[...] + 1.0
 
     _ = str(jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32)))
+
+  def test_copy_gmem_to_smem_l2_cache_hint(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    def make_copy_kernel(l2_cache_hint):
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct(shape, dtype),
+          scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+      )
+      def kernel(x_gmem, o_gmem, x_smem, barrier):
+        plgpu.copy_gmem_to_smem(
+            x_gmem, x_smem, barrier, l2_cache_hint=l2_cache_hint
+        )
+        plgpu.barrier_wait(barrier)
+        o_gmem[...] = x_smem[...]
+
+      return kernel
+
+    default_jaxpr = jax.make_jaxpr(make_copy_kernel(None))(
+        jax.ShapeDtypeStruct(shape, dtype)
+    )
+    self.assertNotIn("l2_cache_hint", str(default_jaxpr))
+
+    hinted_jaxpr = jax.make_jaxpr(make_copy_kernel("evict_first"))(
+        jax.ShapeDtypeStruct(shape, dtype)
+    )
+    self.assertIn("l2_cache_hint=evict_first", str(hinted_jaxpr))
 
   def test_wgmma(self):
     transforms = self.default_transforms(dtype=jnp.float16)
