@@ -29,6 +29,7 @@ from jax._src import ffi
 from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
 from jax._src import rng_order
+from jax._src import shard_map
 from jax._src.sharding import Sharding
 from jax._src import source_info_util
 from jax._src import tree_util
@@ -1307,23 +1308,22 @@ def _per_shard_iota_2x32(
   return list(reduce(lambda a, b: _add_2x32(*a, *b), terms))
 
 
-def _iota_2x32_shape_collective_rule(
-    in_avals, out_avals, *, shape, out_sharding
-):
-  del in_avals, out_sharding
-  out_aval, _ = out_avals
-  parts = out_aval.sharding.spec.partitions
-  if all(p is None for p in parts):
-    return core.PartitioningRule(
-        per_shard_params={'shape': shape, 'out_sharding': None})
-  local_shape = out_aval.sharding.shard_shape(shape)
-  def in_collective():
-    shard_indices = [
-        None if p is None else parallel.axis_index(p) for p in parts]
-    return _per_shard_iota_2x32(local_shape, shape, shard_indices)
-  return core.PartitioningRule(in_collective=in_collective, bind_prim=False)
+def _iota_2x32_shape_partition_rule(in_avals, out_avals, *, shape, out_sharding):
+  del in_avals
+  if not all(core.is_constant_dim(d) for d in shape):
+    return iota_2x32_shape_p.bind(shape=shape, out_sharding=out_sharding)
+  out_s = out_avals[0].sharding
+
+  def per_shard():
+    indices = [None if p is None else parallel.axis_index(p)
+               for p in out_s.spec.partitions]
+    return _per_shard_iota_2x32(out_s.shard_shape(shape), shape, indices)
+
+  if not out_s.mesh.explicit_axes:
+    return per_shard()
+  return shard_map.shard_map(per_shard, out_specs=out_s.spec, check_vma=False)()
 
 
 mlir.register_lowering(iota_2x32_shape_p, iota_2x32_shape_lowering)
-core.collective_rules[iota_2x32_shape_p] = (
-    _iota_2x32_shape_collective_rule)
+core.decompose_partition_rules[iota_2x32_shape_p] = (
+    _iota_2x32_shape_partition_rule)

@@ -1887,6 +1887,18 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertNotIn('4x6xui64', lowered_iota)
     self.assertNotIn('0xui', lowered_iota)
 
+    def replicated_iota():
+      return prng.iota_2x32_shape((4, 6))
+
+    replicated = jax.jit(replicated_iota)
+    manual = jax.jit(jax.shard_map(replicated_iota, out_specs=P()))
+    with mesh.jax_partitioning(False):
+      expected = replicated()
+    self.assertNotIn('4x6xui64', replicated.lower().as_text())
+    self.assertNotIn('4x6xui64', manual.lower().as_text())
+    self.assertArraysEqual(replicated(), expected)
+    self.assertArraysEqual(manual(), expected)
+
     @jax.jit
     def f(k):
       return jax.random.bits(
